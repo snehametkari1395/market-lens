@@ -141,7 +141,7 @@ Notes for the hosted version:
 
 - **Shared key:** visitors without a key of their own use `OPENROUTER_API_KEY` for the assistant, 8-K summaries and filing search. The key is used only on the server, never put in a sidebar field, so it never reaches visitors' browsers (admins see it pre-filled). Shared use is fixed to `SHARED_MODEL` and stops for everyone once `SHARED_DAILY_BUDGET_USD` is spent that day; evaluation runs and automated knowledge-base updates need the visitor's own key. Visitors can still paste their own key to choose any model.
 - **Hard spending cap:** the in-app allowance resets when the app restarts. For a limit that can't be exceeded, create a separate OpenRouter key for this app and set a credit limit on it (OpenRouter → Keys → Edit → Credit limit), e.g. $5.
-- **Knowledge base ships with the app:** `data/chroma/` is committed with the latest 10-K of AAPL, MSFT, NVDA, JPM, AMZN, TSLA, JNJ and XOM (built with `scripts/build_knowledge_base.py`), so the hosted app starts with filings to search.
+- **Knowledge base ships with the app:** `data/chroma/` is committed with the latest 10-K of AAPL, MSFT, NVDA, JPM, AMZN, TSLA, JNJ and XOM plus the latest 20-F of SAP and ASML (built with `scripts/build_knowledge_base.py`), so the hosted app starts with filings to search.
 - **Storage is temporary:** accounts, logs and any filings indexed on the hosted app are reset when it restarts or goes to sleep. To keep more companies, index them locally with `scripts/build_knowledge_base.py`, then commit and push `data/chroma/`.
 - **Price history** comes from Yahoo Finance when no Alpha Vantage key is set; Yahoo sometimes blocks cloud servers, so paste an Alpha Vantage key if the chart doesn't load.
 
@@ -159,7 +159,7 @@ Notes for the hosted version:
 
 ### Tool calling
 
-The model never makes up figures: it is given six tools (`tools.py`) and decides which to call.
+The model never makes up figures: it is given nine tools (`tools.py`) and decides which to call.
 
 1. The app sends the question plus a description of each tool: its name, purpose and input fields.
 2. Instead of answering, the model replies "call `fetch_sec_financials` with ticker=AAPL, metric=revenue".
@@ -167,7 +167,7 @@ The model never makes up figures: it is given six tools (`tools.py`) and decides
 4. The model reads the result and either calls another tool or writes the final answer. This repeats for up to five rounds (`agent.py`).
 5. The app builds numbered citations from the tool results, so every figure links to its source.
 
-The tools: SEC financials, ratio calculation, company comparison, filing search, 8-K company events, and stock quote. The same tools are also served by an MCP server (`mcp_server.py`).
+The tools: SEC financials, ratio calculation, company comparison, filing search, 8-K company events, upcoming earnings, valuation (market cap, P/E), private-company funding (Form D), and stock quote. The same tools are also served by an MCP server (`mcp_server.py`).
 
 ### Project structure
 
