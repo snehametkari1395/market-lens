@@ -26,6 +26,7 @@ Market Lens is a Streamlit research assistant for comparing public companies usi
 - Remote MCP tools: connect the assistant to any public streamable-HTTP MCP server (default: DeepWiki)
 - Rate limiting (questions per minute/hour and a daily spending limit, per user; non-admins can only lower the defaults) and API key management (masked display, key testing, forget keys)
 - Logging and monitoring: redacted JSON-lines event log and rotating text log in `data/logs/`, plus a Monitoring tab with answers, error rate, latency, tokens, cost, tool usage, and recent errors
+- Query translation: multi-query rewrites plus a step-back question for every filing search, fused with Reciprocal Rank Fusion and shown in the retrieval view
 - Hybrid search: BM25 keyword search and vector search merged with Reciprocal Rank Fusion (default), with vector-only and keyword-only also available and a side-by-side comparison in the Filing library
 - A/B testing of retrieval strategies: deterministic per-user assignment, thumbs-up/down feedback on answers, and a per-variant comparison with a two-proportion z-test (Monitoring tab)
 - Automated knowledge-base updates: a background scheduler in the app server, plus `python -m finance_research.scheduler` for Windows Task Scheduler or cron
@@ -151,8 +152,10 @@ Notes for the hosted version:
 1. **Ingest:** the Filing library downloads a company's 10-K annual reports from SEC EDGAR (`sec_client.py`).
 2. **Chunk:** each report is split into overlapping passages, tagged with ticker, year, section and source URL (`rag.py`).
 3. **Embed and store:** passages are turned into vectors with OpenRouter's `text-embedding-3-small` and stored in a local Chroma database.
-4. **Retrieve:** a question is matched two ways, by meaning (vector similarity) and by exact words (BM25 keyword search), and the two rankings are merged with Reciprocal Rank Fusion.
-5. **Generate:** the best passages go to the model, which answers using only them and cites each one. The passages are wrapped as untrusted text, so instructions hidden inside a filing are ignored.
+4. **Translate the query (multi-query + step-back):** before searching, the model rewrites the question two ways in 10-K wording (e.g. "Is Apple worried about China?" becomes "What risk factors related to China does Apple disclose?") and adds one broader *step-back* question. Each version is searched and the ranked lists are merged with Reciprocal Rank Fusion, so a passage found by several versions rises to the top. On by default; switch it off under *Retrieval & tools*. The rewrites are shown in "How filing search found this".
+5. **Structured retrieval:** the model fills the search tool's structured fields (ticker and optional fiscal year), which become metadata filters, so only that company's (and year's) chunks are searched.
+6. **Retrieve:** each query is matched two ways, by meaning (vector similarity) and by exact words (BM25 keyword search), and the two rankings are merged with Reciprocal Rank Fusion.
+7. **Generate:** the best passages go to the model, which answers using only them and cites each one. The passages are wrapped as untrusted text, so instructions hidden inside a filing are ignored.
 
 ### Tool calling
 

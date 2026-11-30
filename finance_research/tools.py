@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from langchain_core.tools import tool
@@ -10,7 +10,7 @@ from finance_research.events import get_company_events
 from finance_research.market import earnings_calendar, get_quote, normalize_ticker, upcoming_for
 from finance_research.valuation import get_valuation as _get_valuation
 from finance_research.private_companies import PRIVATE_COMPANIES, get_private_funding
-from finance_research.rag import DEFAULT_STRATEGY, SEARCH_STRATEGIES, search_filings
+from finance_research.rag import DEFAULT_STRATEGY, SEARCH_STRATEGIES, search_filings, search_filings_translated, translate_query
 from finance_research.security import sanitize_untrusted
 from finance_research.sec_client import (
     METRICS,
@@ -124,11 +124,14 @@ class ToolKit:
         vector_store: object | None,
         market_data_key: str = "",
         search_strategy: str = DEFAULT_STRATEGY,
+        query_translator: Callable[[str], str] | None = None,
     ) -> None:
         self.user_agent = user_agent
         self.vector_store = vector_store
         self.market_data_key = market_data_key
         self.search_strategy = search_strategy
+        # Optional: prompt -> text. When set, filing search rewrites the question (multi-query + step-back).
+        self.query_translator = query_translator
 
     def fetch_sec_financials(self, ticker: str, metric: str, years: int = 5) -> dict[str, Any]:
         if metric not in METRICS:
@@ -161,7 +164,16 @@ class ToolKit:
         if self.vector_store is None:
             return {"message": "Filing search is unavailable until an OpenRouter key is configured."}
         strategy = strategy if strategy in SEARCH_STRATEGIES else self.search_strategy
-        results = search_filings(self.vector_store, ticker, question, report_year=report_year, strategy=strategy)
+        queries, translation_error = [{"query": question.strip(), "kind": "original"}], None
+        if self.query_translator is not None:
+            try:
+                queries = translate_query(question, self.query_translator)
+            except Exception as error:  # a failed rewrite must not stop the search
+                translation_error = str(error)[:200]
+        if len(queries) > 1:
+            results = search_filings_translated(self.vector_store, ticker, queries, report_year=report_year, strategy=strategy)
+        else:
+            results = search_filings(self.vector_store, ticker, question, report_year=report_year, strategy=strategy)
         year_note = None
         if not results and report_year is not None:
             # Models often guess a year from their training data; fall back to whatever years are indexed.
@@ -185,7 +197,11 @@ class ToolKit:
             "top_k": 5,
             "strategy": strategy,
             "embedding_model": "openai/text-embedding-3-small",
+            "query_translation": self.query_translator is not None,
+            "queries": queries,
         }
+        if translation_error:
+            retrieval["query_translation_error"] = translation_error
         if not results:
             return {
                 "message": f"No indexed filing passages found for {ticker.upper()}. Index its annual report (10-K or 20-F) first.",
@@ -273,8 +289,9 @@ def build_tools(
     vector_store: object | None,
     market_data_key: str = "",
     search_strategy: str = DEFAULT_STRATEGY,
+    query_translator: Callable[[str], str] | None = None,
 ) -> list[object]:
-    kit = ToolKit(user_agent, vector_store, market_data_key, search_strategy)
+    kit = ToolKit(user_agent, vector_store, market_data_key, search_strategy, query_translator)
 
     @tool(description=TOOL_DESCRIPTIONS["fetch_sec_financials"])
     def fetch_sec_financials(ticker: str, metric: str, years: int = 5) -> str:

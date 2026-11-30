@@ -513,6 +513,15 @@ def _render_retrieval(retrieval: dict[str, Any], results: list[dict[str, Any]], 
     year = retrieval.get("report_year")
     strategy = retrieval.get("strategy", "vector")
     scope = f"Only {retrieval.get('ticker', '?')} chunks" + (f" from FY{year}" if year else ", all years")
+    queries = retrieval.get("queries") or []
+    if len(queries) > 1:
+        with st.container(border=True):
+            st.markdown("**0 · Query translation**: the question was searched in these versions, then the results were merged")
+            kind_labels = {"original": "Your question", "rephrased": "Rephrased (10-K wording)", "step-back": "Step-back (broader)"}
+            for item in queries:
+                st.caption(f"**{kind_labels.get(item['kind'], item['kind'])}:** {item['query']}")
+    elif retrieval.get("query_translation_error"):
+        st.caption(f"Query translation was skipped ({retrieval['query_translation_error']}); the original question was searched.")
     if strategy == "hybrid":
         steps = [
             ("1 · Question", f"“{_shorten(retrieval.get('query', ''), 70)}”"),
@@ -559,9 +568,28 @@ def _render_retrieval(retrieval: dict[str, Any], results: list[dict[str, Any]], 
         "keyword": "BM25 score relative to the best match, 0–1",
         "hybrid": "fused score relative to a chunk ranked first by both methods, 0–1",
     }[strategy]
+    if len(queries) > 1:
+        explanation = f"fused score across the {len(queries)} versions of the question, 0–1"
     st.markdown(f"**Relevance of each retrieved chunk** ({explanation})")
     st.bar_chart(chart, x="Chunk", y="Relevance", horizontal=True, sort=False, height=60 + 38 * len(results))
-    if strategy == "hybrid":
+    if len(queries) > 1:
+        st.markdown("**How many versions of the question found each chunk** (found by more versions = more likely relevant)")
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Final rank": [item["rank"] for item in results],
+                    "Found by": [f"{item.get('matched_queries', 1)} of {len(queries)}" for item in results],
+                    **{
+                        f"Rank for version {index + 1}": [item.get(f"q{index}_rank") or "—" for item in results]
+                        for index in range(len(queries))
+                    },
+                    "RRF score": [item.get("rrf_score") for item in results],
+                }
+            ),
+            hide_index=True,
+            key=f"{key}-translation",
+        )
+    elif strategy == "hybrid":
         st.markdown("**Where each chunk ranked in the two searches** (— means it wasn't in that list)")
         st.dataframe(
             pd.DataFrame(
@@ -945,6 +973,7 @@ st.session_state.setdefault("limit_per_hour", DEFAULT_LIMITS.per_hour)
 st.session_state.setdefault("limit_daily_budget", DEFAULT_LIMITS.daily_budget_usd)
 st.session_state.setdefault("language", "en")
 st.session_state.setdefault("search_strategy", DEFAULT_STRATEGY)
+st.session_state.setdefault("query_translation", True)
 st.session_state.setdefault("tool_source", "builtin")
 
 
@@ -1149,6 +1178,13 @@ with st.sidebar:
             key="search_strategy",
             disabled=ab_variant is not None,
             help="Hybrid combines keyword (BM25) and vector search with Reciprocal Rank Fusion.",
+        )
+        st.toggle(
+            "Query translation (multi-query + step-back)",
+            key="query_translation",
+            help="Before searching the filings, the model rewrites your question two ways in 10-K wording and adds a "
+            "broader 'step-back' question. All versions are searched and the results merged, so the right passage is "
+            "found even when the report uses different words. Costs one small extra model call per search.",
         )
         if ab_variant is not None:
             st.caption(
@@ -2874,6 +2910,7 @@ with assistant:
                 "question_preview": question[:120],
                 "language": language,
                 "strategy": search_strategy,
+                "query_translation": bool(st.session_state["query_translation"]),
                 "tool_source": st.session_state["tool_source"],
                 "experiment": experiment.name if ab_variant else None,
                 "variant": ab_variant,
@@ -2885,6 +2922,14 @@ with assistant:
                     raise ValueError(f"Add your {provider.key_label} in the sidebar to use the research assistant.")
                 limiter.check(user_id, user_limits)
                 _check_shared_allowance(using_shared_key or shared_embeddings)
+                translation_usage: list[dict[str, int]] = []
+
+                def _translate_query(prompt: str) -> str:
+                    """Query translation for filing search: one short call to the same model, counted in the cost."""
+                    text, used = complete(provider_key, chat_key, model_name.strip(), prompt, max_tokens=300)
+                    translation_usage.append(used)
+                    return text
+
                 if st.session_state["tool_source"] == "mcp_server":
                     with st.spinner("Connecting to the Market Lens MCP server…"):
                         server_url, server_specs = _market_lens_mcp_server(sec_email.strip(), openrouter_key.strip(), market_data_key.strip())
@@ -2895,7 +2940,10 @@ with assistant:
                     )
                 else:
                     vector_store = _cached_vector_store(openrouter_key, str(VECTOR_DIR)) if openrouter_key.strip() else None
-                    tools = build_tools(user_agent, vector_store, market_data_key, search_strategy)
+                    tools = build_tools(
+                        user_agent, vector_store, market_data_key, search_strategy,
+                        query_translator=_translate_query if st.session_state["query_translation"] else None,
+                    )
                 if st.session_state["mcp_enabled"]:
                     mcp_url = st.session_state["mcp_url"]
                     tools += build_mcp_tools(mcp_url, _cached_mcp_tool_specs(mcp_url))
@@ -2912,6 +2960,11 @@ with assistant:
                     status.update(label="Research complete", state="complete")
                 tool_results = _tool_results_from_messages(agent_messages)
                 usage = summarize_usage(agent_messages)
+                for used in translation_usage:  # the query-translation calls cost tokens too
+                    usage["input_tokens"] += int(used.get("input_tokens") or 0)
+                    usage["output_tokens"] += int(used.get("output_tokens") or 0)
+                    usage["total_tokens"] += int(used.get("input_tokens") or 0) + int(used.get("output_tokens") or 0)
+                    usage["model_calls"] += 1
                 cost = estimate_cost(usage, price_for(provider_key, model_name.strip(), _cached_pricing()))
                 usage["cost_usd"] = cost
                 usage["provider"] = provider_key

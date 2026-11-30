@@ -5,7 +5,7 @@ import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -352,3 +352,78 @@ def index_summary(persist_directory: str | Path) -> list[dict[str, Any]]:
         {"ticker": ticker, "report_year": year, "chunks": chunks}
         for (ticker, year), chunks in sorted(counts.items())
     ]
+
+
+# ---------------------------------------------------------------------------
+# Query translation: multi-query + step-back, fused with Reciprocal Rank Fusion
+# ---------------------------------------------------------------------------
+
+QUERY_TRANSLATION_PROMPT = """You help search a US company's SEC annual report (Form 10-K).
+Rewrite the question below so a search finds the right passages.
+
+Return only JSON with two keys:
+- "rephrased": a list of 2 rewrites that use the words a 10-K would use (e.g. "risk factors",
+  "net sales", "liquidity", "segment", "competition") and keep every company, product and year mentioned
+- "step_back": 1 broader question about the same company's general topic behind the question
+  (keep the company's name; e.g. "Is Apple worried about China?" -> "What geographic and supply-chain
+  risks does Apple report?")
+
+Write in English. Do not answer the question.
+
+Question: {question}"""
+MAX_QUERY_VARIANTS = 3
+
+
+def parse_query_variants(text: str, question: str) -> list[dict[str, str]]:
+    """The original question plus up to three model-written variants, de-duplicated.
+
+    Falls back to just the original question when the reply isn't usable, so search always runs.
+    """
+    queries = [{"query": question.strip(), "kind": "original"}]
+    match = re.search(r"\{.*\}", text or "", re.DOTALL)
+    try:
+        payload = json.loads(match.group(0)) if match else {}
+    except ValueError:
+        payload = {}
+    candidates = [("rephrased", item) for item in (payload.get("rephrased") or []) if isinstance(item, str)]
+    if isinstance(payload.get("step_back"), str):
+        candidates.append(("step-back", payload["step_back"]))
+    seen = {question.strip().lower()}
+    for kind, value in candidates:
+        cleaned = " ".join(value.split())[:300]
+        if cleaned and cleaned.lower() not in seen and len(queries) <= MAX_QUERY_VARIANTS:
+            queries.append({"query": cleaned, "kind": kind})
+            seen.add(cleaned.lower())
+    return queries
+
+
+def translate_query(question: str, generate: Callable[[str], str]) -> list[dict[str, str]]:
+    """Ask the model for alternative search queries; `generate` takes a prompt and returns text."""
+    return parse_query_variants(generate(QUERY_TRANSLATION_PROMPT.format(question=question.strip())), question)
+
+
+def search_filings_translated(
+    vector_store: Chroma,
+    ticker: str,
+    queries: list[dict[str, str]],
+    report_year: int | None = None,
+    count: int = 5,
+    strategy: str = DEFAULT_STRATEGY,
+) -> list[dict[str, Any]]:
+    """Run the chosen search once per query and merge the ranked lists with Reciprocal Rank Fusion.
+
+    A chunk found by several phrasings of the question rises to the top; `matched_queries` says how many.
+    """
+    ranked_lists = {
+        f"q{index}": search_filings(vector_store, ticker, item["query"], report_year, 10, strategy)
+        for index, item in enumerate(queries)
+    }
+    fused = reciprocal_rank_fusion(ranked_lists)[:count]
+    best_possible = len(ranked_lists) / (RRF_K + 1)  # ranked first for every query
+    for rank, item in enumerate(fused, start=1):
+        item["matched_queries"] = sum(1 for name in ranked_lists if f"{name}_rank" in item)
+        item["relevance"] = round(item["rrf_score"] / best_possible, 3)
+        item["rrf_score"] = round(item["rrf_score"], 5)
+        item["rank"] = rank
+        item["strategy"] = strategy
+    return fused
