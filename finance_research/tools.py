@@ -10,7 +10,9 @@ from finance_research.events import get_company_events
 from finance_research.market import earnings_calendar, get_quote, normalize_ticker, upcoming_for
 from finance_research.valuation import get_valuation as _get_valuation
 from finance_research.private_companies import PRIVATE_COMPANIES, get_private_funding
+from finance_research.prompts import get_prompt
 from finance_research.rag import DEFAULT_STRATEGY, SEARCH_STRATEGIES, search_filings, search_filings_translated, translate_query
+from finance_research.schemas import TOOL_INPUTS
 from finance_research.security import sanitize_untrusted
 from finance_research.sec_client import (
     METRICS,
@@ -198,6 +200,7 @@ class ToolKit:
             "strategy": strategy,
             "embedding_model": "openai/text-embedding-3-small",
             "query_translation": self.query_translator is not None,
+            "query_translation_prompt": get_prompt("query_translation").id if self.query_translator is not None else None,
             "queries": queries,
         }
         if translation_error:
@@ -293,39 +296,39 @@ def build_tools(
 ) -> list[object]:
     kit = ToolKit(user_agent, vector_store, market_data_key, search_strategy, query_translator)
 
-    @tool(description=TOOL_DESCRIPTIONS["fetch_sec_financials"])
+    @tool(description=TOOL_DESCRIPTIONS["fetch_sec_financials"], args_schema=TOOL_INPUTS["fetch_sec_financials"])
     def fetch_sec_financials(ticker: str, metric: str, years: int = 5) -> str:
         return _json(kit.fetch_sec_financials(ticker, metric, years))
 
-    @tool(description=TOOL_DESCRIPTIONS["calculate_financial_ratio"])
+    @tool(description=TOOL_DESCRIPTIONS["calculate_financial_ratio"], args_schema=TOOL_INPUTS["calculate_financial_ratio"])
     def calculate_financial_ratio(ticker: str, ratio: str, fiscal_year: int) -> str:
         return _json(kit.calculate_financial_ratio(ticker, ratio, fiscal_year))
 
-    @tool(description=TOOL_DESCRIPTIONS["compare_companies"])
+    @tool(description=TOOL_DESCRIPTIONS["compare_companies"], args_schema=TOOL_INPUTS["compare_companies"])
     def compare_companies(tickers: list[str], metric: str, years: int = 5) -> str:
         return _json(kit.compare_companies(tickers, metric, years))
 
-    @tool(description=TOOL_DESCRIPTIONS["search_filing_knowledge"])
+    @tool(description=TOOL_DESCRIPTIONS["search_filing_knowledge"], args_schema=TOOL_INPUTS["search_filing_knowledge"])
     def search_filing_knowledge(ticker: str, question: str, report_year: int | None = None) -> str:
         return _json(kit.search_filing_knowledge(ticker, question, report_year))
 
-    @tool(description=TOOL_DESCRIPTIONS["fetch_stock_quote"])
+    @tool(description=TOOL_DESCRIPTIONS["fetch_stock_quote"], args_schema=TOOL_INPUTS["fetch_stock_quote"])
     def fetch_stock_quote(ticker: str) -> str:
         return _json(kit.fetch_stock_quote(ticker))
 
-    @tool("get_company_events", description=TOOL_DESCRIPTIONS["get_company_events"])
+    @tool("get_company_events", description=TOOL_DESCRIPTIONS["get_company_events"], args_schema=TOOL_INPUTS["get_company_events"])
     def get_company_events_tool(ticker: str, days: int = 180) -> str:
         return _json(kit.get_company_events(ticker, days))
 
-    @tool(description=TOOL_DESCRIPTIONS["get_upcoming_earnings"])
+    @tool(description=TOOL_DESCRIPTIONS["get_upcoming_earnings"], args_schema=TOOL_INPUTS["get_upcoming_earnings"])
     def get_upcoming_earnings(tickers: list[str]) -> str:
         return _json(kit.get_upcoming_earnings(tickers))
 
-    @tool(description=TOOL_DESCRIPTIONS["get_valuation"])
+    @tool(description=TOOL_DESCRIPTIONS["get_valuation"], args_schema=TOOL_INPUTS["get_valuation"])
     def get_valuation(ticker: str) -> str:
         return _json(kit.get_valuation(ticker))
 
-    @tool(description=TOOL_DESCRIPTIONS["get_private_company_funding"])
+    @tool(description=TOOL_DESCRIPTIONS["get_private_company_funding"], args_schema=TOOL_INPUTS["get_private_company_funding"])
     def get_private_company_funding(company: str) -> str:
         return _json(kit.get_private_company_funding(company))
 

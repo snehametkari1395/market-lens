@@ -21,6 +21,18 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from finance_research.rag import DEFAULT_STRATEGY, SEARCH_STRATEGIES
+from finance_research.schemas import (
+    CompanyName,
+    CompareTickers,
+    Days,
+    EarningsTickers,
+    FiscalYear,
+    MetricKey,
+    Question,
+    RatioKey,
+    Ticker,
+    Years,
+)
 from finance_research.tools import TOOL_DESCRIPTIONS, ToolKit
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -50,15 +62,15 @@ def create_server(kit: ToolKit | None = None) -> MCPServer:
     )
 
     @server.tool(description=TOOL_DESCRIPTIONS["fetch_sec_financials"])
-    def fetch_sec_financials(ticker: str, metric: str, years: int = 5) -> dict[str, Any]:
+    def fetch_sec_financials(ticker: Ticker, metric: MetricKey, years: Years = 5) -> dict[str, Any]:
         return toolkit.fetch_sec_financials(ticker, metric, years)
 
     @server.tool(description=TOOL_DESCRIPTIONS["calculate_financial_ratio"])
-    def calculate_financial_ratio(ticker: str, ratio: str, fiscal_year: int) -> dict[str, Any]:
+    def calculate_financial_ratio(ticker: Ticker, ratio: RatioKey, fiscal_year: FiscalYear) -> dict[str, Any]:
         return toolkit.calculate_financial_ratio(ticker, ratio, fiscal_year)
 
     @server.tool(description=TOOL_DESCRIPTIONS["compare_companies"])
-    def compare_companies(tickers: list[str], metric: str, years: int = 5) -> dict[str, Any]:
+    def compare_companies(tickers: CompareTickers, metric: MetricKey, years: Years = 5) -> dict[str, Any]:
         return toolkit.compare_companies(tickers, metric, years)
 
     @server.tool(
@@ -66,28 +78,28 @@ def create_server(kit: ToolKit | None = None) -> MCPServer:
         + " Optional strategy: hybrid, vector or keyword (default set by the server)."
     )
     def search_filing_knowledge(
-        ticker: str, question: str, report_year: int | None = None, strategy: str | None = None
+        ticker: Ticker, question: Question, report_year: FiscalYear | None = None, strategy: str | None = None
     ) -> dict[str, Any]:
         return toolkit.search_filing_knowledge(ticker, question, report_year, strategy)
 
     @server.tool(description=TOOL_DESCRIPTIONS["fetch_stock_quote"])
-    def fetch_stock_quote(ticker: str) -> dict[str, Any]:
+    def fetch_stock_quote(ticker: Ticker) -> dict[str, Any]:
         return toolkit.fetch_stock_quote(ticker)
 
     @server.tool(description=TOOL_DESCRIPTIONS["get_company_events"])
-    def get_company_events(ticker: str, days: int = 180) -> dict[str, Any]:
+    def get_company_events(ticker: Ticker, days: Days = 180) -> dict[str, Any]:
         return toolkit.get_company_events(ticker, days)
 
     @server.tool(description=TOOL_DESCRIPTIONS["get_upcoming_earnings"])
-    def get_upcoming_earnings(tickers: list[str]) -> dict[str, Any]:
+    def get_upcoming_earnings(tickers: EarningsTickers) -> dict[str, Any]:
         return toolkit.get_upcoming_earnings(tickers)
 
     @server.tool(description=TOOL_DESCRIPTIONS["get_valuation"])
-    def get_valuation(ticker: str) -> dict[str, Any]:
+    def get_valuation(ticker: Ticker) -> dict[str, Any]:
         return toolkit.get_valuation(ticker)
 
     @server.tool(description=TOOL_DESCRIPTIONS["get_private_company_funding"])
-    def get_private_company_funding(company: str) -> dict[str, Any]:
+    def get_private_company_funding(company: CompanyName) -> dict[str, Any]:
         return toolkit.get_private_company_funding(company)
 
     return server

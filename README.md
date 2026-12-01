@@ -40,6 +40,9 @@ Market Lens is a Streamlit research assistant for comparing public companies usi
 - Factor scorecard: 0–100 scores on eight factors (growth, profitability, efficiency, cash quality, financial health, consistency, innovation, shareholder return) using fixed, published scales and adjustable weights; a transparent summary, not a recommendation
 - The research tools as an MCP server (`finance_research/mcp_server.py`), usable by any MCP client and selectable as the assistant's tool source in the app
 - RAG evaluation: synthetic test sets from indexed filings, retrieval metrics (hit rate@k, recall@1, MRR) per strategy, and RAGAs-style LLM-judged faithfulness, answer relevancy, context precision and answer correctness
+- Prompt versioning: every prompt the app sends to a model lives in `finance_research/prompts.py` with a version number and changelog; older versions stay available, placeholders are checked, and the active version is logged with every answer (Monitoring → "Answers by prompt version") and saved with every evaluation run
+- Pydantic structured outputs: model replies that must be JSON (query rewrites, evaluation questions, judge scores) are validated against Pydantic schemas (`finance_research/schemas.py`); a reply that doesn't fit gets one retry with the validation error and the JSON schema, then a safe fallback
+- Consistent schema validation: one set of Pydantic input types (ticker format, allowed metrics and ratios, year and day ranges) is shared by the LangChain tools, the Anthropic tool definitions and the MCP server; invalid arguments come back to the model as a typed `invalid_input` error so it can correct itself, and saved files (evaluation test set, A/B settings) are validated on load
 
 ## End-to-end smoke test (real API calls)
 
@@ -181,6 +184,7 @@ The tools: SEC financials, ratio calculation, company comparison, filing search,
 | `finance_research/events.py` | 8-K company events |
 | `finance_research/analytics.py`, `prices.py`, `screening.py` | Ratios, scorecard, share prices, shortlist |
 | `finance_research/security.py`, `auth.py`, `ratelimit.py`, `monitoring.py` | Prompt-injection guards, accounts, limits, logging |
+| `finance_research/prompts.py`, `schemas.py` | Versioned prompts; Pydantic schemas for model replies, tool inputs and saved files |
 | `tests/` | Automated tests (run with `pytest`) |
 
 ## Current limitations

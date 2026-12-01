@@ -15,7 +15,7 @@ from requests import RequestException
 
 import altair as alt
 
-from finance_research.agent import AgentRunError, complete, run_research_agent
+from finance_research.agent import SYSTEM_PROMPT_VERSION, AgentRunError, complete, run_research_agent
 from finance_research.analytics import (
     FACTORS,
     KPI_LABELS,
@@ -46,6 +46,8 @@ from finance_research.factcheck import verify_answer
 from finance_research.prices import PriceDataError, fetch_price_history, indexed_prices, price_growth
 from finance_research.evaluation import evaluate_generation, evaluate_retrieval, generate_test_set, list_runs, save_run
 from finance_research.experiments import Experiment, assign_variant, summarize_experiment, verdict
+from finance_research.prompts import active_prompt_ids, prompt_history
+from finance_research.schemas import ExperimentSettings, load_test_set
 from finance_research.glossary import APP_IN_ONE_LINE, GLOSSARY, QUICK_START, TAB_TOUR, search_glossary
 from finance_research.i18n import LANGUAGES, translate
 from finance_research.mcp_server import LocalServer
@@ -836,16 +838,16 @@ EXPERIMENT_FILE = DATA_DIR / "experiment.json"
 
 
 def _load_experiment_settings() -> dict[str, Any]:
-    defaults = {"enabled": False, "name": "rag-strategy-1", "variant_a": "vector", "variant_b": "hybrid", "share_b": 0.5}
+    """The saved A/B settings, validated; a missing or damaged file falls back to the defaults."""
     try:
-        return {**defaults, **json.loads(EXPERIMENT_FILE.read_text(encoding="utf-8"))}
-    except (FileNotFoundError, json.JSONDecodeError):
-        return defaults
+        return ExperimentSettings.model_validate_json(EXPERIMENT_FILE.read_text(encoding="utf-8")).model_dump()
+    except (FileNotFoundError, ValueError):  # pydantic.ValidationError is a ValueError
+        return ExperimentSettings().model_dump()
 
 
 def _save_experiment_settings(settings: dict[str, Any]) -> None:
     EXPERIMENT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    EXPERIMENT_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    EXPERIMENT_FILE.write_text(ExperimentSettings.model_validate(settings).model_dump_json(indent=2), encoding="utf-8")
 
 
 def _render_sign_in() -> None:
@@ -2990,6 +2992,10 @@ with assistant:
                     tool_errors=sum(1 for item in tool_results if isinstance(item["content"], dict) and item["content"].get("error")),
                     figures_checked=verification["checked"],
                     figures_unverified=verification["unverified"],
+                    prompt_version=SYSTEM_PROMPT_VERSION,
+                    query_translation_prompt=(
+                        active_prompt_ids("query_translation")["query_translation"] if st.session_state["query_translation"] else None
+                    ),
                 )
                 reply = {
                     "role": "assistant",
@@ -3012,11 +3018,8 @@ with assistant:
                 st.session_state["agent_history"] = [
                     *st.session_state["agent_history"],
                     HumanMessage(content=question),
-                    *[
-                        message
-                        for message in agent_messages
-                        if isinstance(message, AIMessage) and not message.tool_calls
-                    ][-1:],
+                    # The answer as shown, not the raw model text: a withheld prompt leak must not go back to the model.
+                    AIMessage(content=answer),
                 ]
             except PromptInjectionError as error:
                 monitor.event("injection_blocked", level="warning", **log_context, reason=str(error))
@@ -3337,6 +3340,8 @@ def _metric_bars(metrics: dict[str, dict[str, Any]], names: list[str], key: str)
 def _show_run(run: dict[str, Any], key: str) -> None:
     retrieval = run.get("retrieval") or {}
     generation = run.get("generation") or {}
+    if run.get("prompts"):
+        st.caption("Prompt versions: " + " · ".join(f"`{value}`" for value in run["prompts"].values()))
     if retrieval:
         st.markdown(f"**Retrieval** · does the ground-truth chunk come back in the top {retrieval['k']}?")
         frame = pd.DataFrame(retrieval["metrics"]).T.rename(index=SEARCH_STRATEGIES)
@@ -3407,7 +3412,14 @@ with evaluation_tab:
 
     st.markdown("#### 1 · Test set")
     if "eval_testset" not in st.session_state and TESTSET_FILE.exists():
-        st.session_state["eval_testset"] = json.loads(TESTSET_FILE.read_text(encoding="utf-8"))
+        try:
+            saved_rows, dropped_rows = load_test_set(json.loads(TESTSET_FILE.read_text(encoding="utf-8")))
+        except json.JSONDecodeError:
+            saved_rows, dropped_rows = [], 0
+            st.warning("data/eval/testset.json isn't valid JSON, so it was ignored. Generate a new test set.", icon=":material/warning:")
+        if dropped_rows:
+            st.warning(f"{dropped_rows} row(s) in data/eval/testset.json didn't match the test-set schema and were skipped.", icon=":material/warning:")
+        st.session_state["eval_testset"] = saved_rows
     with st.form("eval_testset_form"):
         set_col, count_col = st.columns([3, 1])
         testset_tickers = set_col.multiselect("Companies", eval_tickers, default=eval_tickers[:2], format_func=_company_label)
@@ -3440,7 +3452,9 @@ with evaluation_tab:
             column_config={"ground_truth_chunk": None},
             key="eval_testset_editor",
         )
-        test_set = edited.dropna(subset=["question"]).to_dict("records")
+        test_set, dropped_rows = load_test_set(edited.dropna(subset=["question"]).to_dict("records"))
+        if dropped_rows:
+            st.caption(f":material/warning: {dropped_rows} edited row(s) are incomplete and will be left out of the run.")
 
     st.markdown("#### 2 · Run")
     with st.form("eval_run_form"):
@@ -3577,6 +3591,31 @@ with monitoring:
                         "avg_latency_s": st.column_config.NumberColumn("Avg latency (s)", format="%.1f"),
                     },
                 )
+            if not answers.empty and "prompt_version" in answers:
+                st.markdown("**Answers by prompt version**")
+                by_prompt = (
+                    answers.assign(prompt_version=answers["prompt_version"].fillna("before versioning"), cost_usd=answers["cost_usd"].fillna(0))
+                    .groupby("prompt_version", as_index=False)
+                    .agg(
+                        answers=("kind", "size"),
+                        avg_latency_s=("latency_s", "mean"),
+                        figures_checked=("figures_checked", "sum"),
+                        figures_unverified=("figures_unverified", "sum"),
+                        cost_usd=("cost_usd", "sum"),
+                    )
+                )
+                checked = by_prompt["figures_checked"].where(by_prompt["figures_checked"] > 0)
+                by_prompt["figures_verified"] = 1 - by_prompt["figures_unverified"] / checked
+                st.dataframe(
+                    by_prompt.drop(columns=["figures_unverified"]),
+                    hide_index=True,
+                    column_config={
+                        "prompt_version": "Prompt version",
+                        "avg_latency_s": st.column_config.NumberColumn("Avg latency (s)", format="%.1f"),
+                        "figures_verified": st.column_config.NumberColumn("Figures verified", format="percent"),
+                        "cost_usd": st.column_config.NumberColumn("Cost (USD)", format="$%.5f"),
+                    },
+                )
             problems = frame[frame["level"].isin(["warning", "error"])]
             st.markdown("**Recent warnings and errors**")
             if problems.empty:
@@ -3595,6 +3634,13 @@ with monitoring:
             )
         else:
             st.info("No events in this window yet. Ask the research assistant a question to see data here.")
+
+        with st.expander("Prompt versions", icon=":material/history:"):
+            st.caption(
+                "Every prompt the app sends to a model is versioned in finance_research/prompts.py. "
+                "The active version is logged with each answer and saved with each evaluation run."
+            )
+            st.dataframe(pd.DataFrame(prompt_history()), hide_index=True)
 
         st.markdown("**Your rate limits**")
         limit_status = limiter.status(user_id, user_limits)

@@ -13,61 +13,36 @@ from __future__ import annotations
 
 import json
 import random
-import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from finance_research.prompts import active_prompt_ids, get_prompt
 from finance_research.rag import SEARCH_STRATEGIES, search_filings
+from finance_research.schemas import (
+    EvalQuestion,
+    JudgeVerdict,
+    StructuredOutputError,
+    complete_structured,
+    extract_json_object,
+)
 from finance_research.security import scan_text
 
 Completer = Callable[[str], tuple[str, dict[str, int]]]
 
-QUESTION_PROMPT = """You are building a test set for a search system over SEC 10-K filings.
-Read the passage from {company}'s FY{year} 10-K ({section}) and write ONE specific factual question
-that this passage answers. Rules:
-- The question must make sense on its own (name the company; don't say "this passage").
-- Prefer concrete facts: amounts, names, counts, dates, specific risks or policies.
-- Then write a short reference answer (one or two sentences) using only the passage.
-Reply with JSON only: {{"question": "...", "answer": "..."}}
-
-Passage:
-\"\"\"{text}\"\"\""""
-
-ANSWER_PROMPT = """Answer the question using only the context passages from SEC 10-K filings.
-If the context doesn't contain the answer, say so. Be concise (at most four sentences).
-
-Question: {question}
-
-Context:
-{contexts}"""
-
-JUDGE_PROMPT = """You are grading a retrieval-augmented answer. Score each metric from 0 to 1.
-
-- faithfulness: share of the answer's claims that are supported by the retrieved contexts
-  (1 = every claim supported; an answer that only says the context lacks the answer scores 1).
-- answer_relevancy: how directly the answer addresses the question (1 = fully on point).
-- context_precision: for each retrieved context, in order, is it relevant to the question? Give a list of 0/1.
-- answer_correctness: how well the answer matches the reference answer's facts (1 = same facts).
-
-Question: {question}
-Reference answer: {reference}
-Answer to grade: {answer}
-
-Retrieved contexts:
-{contexts}
-
-Reply with JSON only:
-{{"faithfulness": 0.0, "answer_relevancy": 0.0, "context_precision": [0, 1], "answer_correctness": 0.0, "reason": "one sentence"}}"""
+QUESTION_PROMPT_TEMPLATE = get_prompt("eval_question")
+ANSWER_PROMPT_TEMPLATE = get_prompt("eval_answer")
+JUDGE_PROMPT_TEMPLATE = get_prompt("eval_judge")
+QUESTION_PROMPT = QUESTION_PROMPT_TEMPLATE.text
+ANSWER_PROMPT = ANSWER_PROMPT_TEMPLATE.text
+JUDGE_PROMPT = JUDGE_PROMPT_TEMPLATE.text
+EVAL_PROMPTS = ("eval_question", "eval_answer", "eval_judge")
 
 
 def parse_json_reply(text: str) -> dict[str, Any]:
     """Pull the first JSON object out of a model reply (tolerates code fences and extra text)."""
-    match = re.search(r"\{.*\}", text, re.S)
-    if not match:
-        raise ValueError(f"No JSON object in reply: {text[:120]}")
-    return json.loads(match.group(0))
+    return json.loads(extract_json_object(text))
 
 
 def chunk_id(item: dict[str, Any]) -> str:
@@ -92,29 +67,26 @@ def generate_test_set(
     test_set = []
     for ticker in tickers:
         for chunk in sample_chunks(vector_store, ticker, per_company, seed=seed):
+            prompt = QUESTION_PROMPT_TEMPLATE.render(
+                company=chunk.get("company") or ticker,
+                year=chunk.get("report_year"),
+                section=chunk.get("section") or "narrative",
+                text=chunk["text"][:3000],
+            )
             try:
-                reply, _ = complete(
-                    QUESTION_PROMPT.format(
-                        company=chunk.get("company") or ticker,
-                        year=chunk.get("report_year"),
-                        section=chunk.get("section") or "narrative",
-                        text=chunk["text"][:3000],
-                    )
-                )
-                parsed = parse_json_reply(reply)
-            except (ValueError, json.JSONDecodeError):
-                continue
-            if not parsed.get("question"):
-                continue
+                parsed, _ = complete_structured(complete, prompt, EvalQuestion, retries=1)
+            except StructuredOutputError:
+                continue  # still not a usable question after the retry
             test_set.append(
                 {
                     "id": f"q{len(test_set) + 1}",
                     "ticker": ticker.upper(),
                     "report_year": chunk.get("report_year"),
-                    "question": str(parsed["question"]).strip(),
-                    "reference_answer": str(parsed.get("answer", "")).strip(),
+                    "question": parsed.question,
+                    "reference_answer": parsed.answer.strip(),
                     "ground_truth_chunk": chunk_id(chunk),
                     "section": chunk.get("section"),
+                    "prompt": QUESTION_PROMPT_TEMPLATE.id,
                 }
             )
     return test_set
@@ -157,13 +129,6 @@ def _contexts_block(results: list[dict[str, Any]]) -> str:
     )
 
 
-def _clip(value: Any) -> float | None:
-    try:
-        return max(0.0, min(1.0, float(value)))
-    except (TypeError, ValueError):
-        return None
-
-
 def average_precision(relevance: list[int]) -> float | None:
     """RAGAs context precision: mean of precision@i over the positions i that hold a relevant context."""
     if not relevance:
@@ -201,24 +166,21 @@ def evaluate_generation(
             contexts = _contexts_block(results)
             row: dict[str, Any] = {"id": item["id"], "strategy": strategy, "question": item["question"]}
             try:
-                answer, usage = answer_with(ANSWER_PROMPT.format(question=item["question"], contexts=contexts))
+                answer, usage = answer_with(ANSWER_PROMPT_TEMPLATE.render(question=item["question"], contexts=contexts))
                 add(usage)
-                verdict_text, usage = judge_with(
-                    JUDGE_PROMPT.format(
-                        question=item["question"], reference=item["reference_answer"], answer=answer, contexts=contexts
-                    )
+                judge_prompt = JUDGE_PROMPT_TEMPLATE.render(
+                    question=item["question"], reference=item["reference_answer"], answer=answer, contexts=contexts
                 )
+                verdict, usage = complete_structured(judge_with, judge_prompt, JudgeVerdict, retries=1)
                 add(usage)
-                verdict = parse_json_reply(verdict_text)
-                relevance = [1 if int(value) else 0 for value in verdict.get("context_precision", [])][: len(results)]
                 row.update(
                     {
                         "answer": answer,
-                        "faithfulness": _clip(verdict.get("faithfulness")),
-                        "answer_relevancy": _clip(verdict.get("answer_relevancy")),
-                        "context_precision": average_precision(relevance),
-                        "answer_correctness": _clip(verdict.get("answer_correctness")),
-                        "judge_reason": str(verdict.get("reason", ""))[:300],
+                        "faithfulness": verdict.faithfulness,
+                        "answer_relevancy": verdict.answer_relevancy,
+                        "context_precision": average_precision(verdict.context_precision[: len(results)]),
+                        "answer_correctness": verdict.answer_correctness,
+                        "judge_reason": verdict.reason,
                     }
                 )
             except Exception as error:  # one failed item shouldn't sink the run
@@ -238,14 +200,14 @@ def evaluate_generation(
         }
         metrics[strategy]["scored"] = len(scored)
         metrics[strategy]["failed"] = sum(1 for row in rows if row["strategy"] == strategy and "error" in row)
-    return {"k": k, "metrics": metrics, "rows": rows, "tokens": tokens}
+    return {"k": k, "metrics": metrics, "rows": rows, "tokens": tokens, "prompts": active_prompt_ids("eval_answer", "eval_judge")}
 
 
 def save_run(eval_dir: str | Path, run: dict[str, Any]) -> Path:
     path = Path(eval_dir)
     path.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    run = {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **run}
+    run = {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "prompts": active_prompt_ids(*EVAL_PROMPTS), **run}
     target = path / f"run-{stamp}.json"
     target.write_text(json.dumps(run, indent=2, ensure_ascii=False), encoding="utf-8")
     return target

@@ -12,6 +12,8 @@ from langchain_core.documents import Document
 from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+from finance_research.prompts import get_prompt
+from finance_research.schemas import QueryVariants, StructuredOutputError, complete_structured, parse_reply
 from finance_research.sec_client import download_filing_text, get_recent_10k_filings
 
 SECTION_PATTERN = re.compile(
@@ -358,48 +360,48 @@ def index_summary(persist_directory: str | Path) -> list[dict[str, Any]]:
 # Query translation: multi-query + step-back, fused with Reciprocal Rank Fusion
 # ---------------------------------------------------------------------------
 
-QUERY_TRANSLATION_PROMPT = """You help search a US company's SEC annual report (Form 10-K).
-Rewrite the question below so a search finds the right passages.
-
-Return only JSON with two keys:
-- "rephrased": a list of 2 rewrites that use the words a 10-K would use (e.g. "risk factors",
-  "net sales", "liquidity", "segment", "competition") and keep every company, product and year mentioned
-- "step_back": 1 broader question about the same company's general topic behind the question
-  (keep the company's name; e.g. "Is Apple worried about China?" -> "What geographic and supply-chain
-  risks does Apple report?")
-
-Write in English. Do not answer the question.
-
-Question: {question}"""
+QUERY_TRANSLATION_PROMPT_TEMPLATE = get_prompt("query_translation")
+QUERY_TRANSLATION_PROMPT = QUERY_TRANSLATION_PROMPT_TEMPLATE.text
 MAX_QUERY_VARIANTS = 3
 
 
-def parse_query_variants(text: str, question: str) -> list[dict[str, str]]:
-    """The original question plus up to three model-written variants, de-duplicated.
-
-    Falls back to just the original question when the reply isn't usable, so search always runs.
-    """
+def _queries_from(variants: QueryVariants, question: str) -> list[dict[str, str]]:
+    """The original question plus up to three validated variants, de-duplicated."""
     queries = [{"query": question.strip(), "kind": "original"}]
-    match = re.search(r"\{.*\}", text or "", re.DOTALL)
-    try:
-        payload = json.loads(match.group(0)) if match else {}
-    except ValueError:
-        payload = {}
-    candidates = [("rephrased", item) for item in (payload.get("rephrased") or []) if isinstance(item, str)]
-    if isinstance(payload.get("step_back"), str):
-        candidates.append(("step-back", payload["step_back"]))
+    candidates = [("rephrased", item) for item in variants.rephrased]
+    if variants.step_back:
+        candidates.append(("step-back", variants.step_back))
     seen = {question.strip().lower()}
     for kind, value in candidates:
-        cleaned = " ".join(value.split())[:300]
+        cleaned = value[:300]
         if cleaned and cleaned.lower() not in seen and len(queries) <= MAX_QUERY_VARIANTS:
             queries.append({"query": cleaned, "kind": kind})
             seen.add(cleaned.lower())
     return queries
 
 
+def parse_query_variants(text: str, question: str) -> list[dict[str, str]]:
+    """Validate a query-translation reply (QueryVariants schema) and turn it into search queries.
+
+    Falls back to just the original question when the reply doesn't fit the schema, so search always runs.
+    """
+    try:
+        return _queries_from(parse_reply(text, QueryVariants), question)
+    except StructuredOutputError:
+        return [{"query": question.strip(), "kind": "original"}]
+
+
 def translate_query(question: str, generate: Callable[[str], str]) -> list[dict[str, str]]:
-    """Ask the model for alternative search queries; `generate` takes a prompt and returns text."""
-    return parse_query_variants(generate(QUERY_TRANSLATION_PROMPT.format(question=question.strip())), question)
+    """Ask the model for alternative search queries; `generate` takes a prompt and returns text.
+
+    A reply that fails validation gets one retry with the error; after that, search uses the original question.
+    """
+    prompt = QUERY_TRANSLATION_PROMPT_TEMPLATE.render(question=question.strip())
+    try:
+        variants, _ = complete_structured(lambda text: (generate(text), {}), prompt, QueryVariants, retries=1)
+    except StructuredOutputError:
+        return [{"query": question.strip(), "kind": "original"}]
+    return _queries_from(variants, question)
 
 
 def search_filings_translated(

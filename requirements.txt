@@ -3,6 +3,7 @@ langchain>=1.0,<2.0
 langchain-openai>=1.0,<2.0
 langchain-chroma>=1.0,<2.0
 langchain-text-splitters>=1.0,<2.0
+pydantic>=2.7,<3
 beautifulsoup4>=4.12,<5
 requests>=2.32,<3
 pandas>=2.2,<4
