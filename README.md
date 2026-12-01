@@ -13,6 +13,7 @@ Market Lens is a Streamlit research assistant for comparing public companies usi
 - Source URLs, fiscal periods, units, validation, and explicit errors for unavailable information
 - Numbered source citations under every assistant answer, built from the data the tools actually retrieved
 - Figure check: every number in an answer is matched against the tool data (allowing for rounding) or recognised as a growth rate or ratio calculated from it; unmatched figures are flagged, and the Monitoring tab tracks the share verified
+- Streaming answers: the final answer appears word by word (OpenRouter, OpenAI and Anthropic), while the prompt-leak check still runs on the streamed text and holds back the last few words until the answer is complete
 - Conversation history with timestamps, Markdown/JSON export, and a clear-conversation button
 - RAG visualization: step-by-step retrieval view with per-chunk relevance scores, an index overview chart, and a "Try a retrieval" panel in the Filing library
 - A Help & guide tab with a live setup checklist and a built-in guide chatbot that works without an API key
@@ -201,7 +202,7 @@ The tools: SEC financials, ratio calculation, company comparison, filing search,
 **AI**
 - Answers can still contain mistakes. The figure check flags numbers that aren't in the source data, but it can't tell whether a correct number is attached to the right company or year, and it doesn't check text-only claims.
 - Retrieval quality depends on chunking and search; the evaluation tab measures it, but scores have not been run regularly.
-- Answers are not streamed, so long answers take several seconds to appear.
+- Only the final answer is streamed: while the assistant is still choosing and calling tools, the status line shows progress but no text. The last few words appear once the whole answer has passed the prompt-leak check.
 - The AI features need the user's own API key and cost a small amount per question.
 
 **Scale**
@@ -214,7 +215,6 @@ The tools: SEC financials, ratio calculation, company comparison, filing search,
 ## Possible improvements
 
 **Short term**
-- Stream answers word by word so the chat feels faster.
 - Add quarterly (10-Q) figures and earnings-call transcripts to the data and the knowledge base.
 - Add a reranking model after hybrid search, and run the RAG evaluation after every change.
 - More valuation measures (price-to-sales, price-to-book) using shares outstanding.

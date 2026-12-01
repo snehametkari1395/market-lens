@@ -2949,7 +2949,16 @@ with assistant:
                 if st.session_state["mcp_enabled"]:
                     mcp_url = st.session_state["mcp_url"]
                     tools += build_mcp_tools(mcp_url, _cached_mcp_tool_specs(mcp_url))
-                with st.status(f"Researching with {model_name}…", expanded=False) as status:
+                status = st.status(f"Researching with {model_name}…", expanded=False)
+                stream_box = st.empty()  # the answer appears here word by word, then the checked text replaces it
+
+                def _show_partial(text: str) -> None:
+                    if text:
+                        stream_box.markdown(text + " ▌")
+                    else:
+                        stream_box.empty()
+
+                with status:
                     answer, agent_messages = run_research_agent(
                         question,
                         chat_key,
@@ -2958,8 +2967,10 @@ with assistant:
                         history=_chat_history(),
                         provider=provider_key,
                         language=language,
+                        on_text=_show_partial,
                     )
                     status.update(label="Research complete", state="complete")
+                stream_box.empty()
                 tool_results = _tool_results_from_messages(agent_messages)
                 usage = summarize_usage(agent_messages)
                 for used in translation_usage:  # the query-translation calls cost tokens too

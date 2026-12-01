@@ -1,9 +1,15 @@
 from __future__ import annotations
 
-import json
-from typing import Any
+from typing import Any, Callable
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    message_chunk_to_message,
+)
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from pydantic import ValidationError
@@ -32,6 +38,70 @@ class AgentRunError(RuntimeError):
     """Raised when the model cannot complete the configured tool-calling workflow."""
 
 
+TextCallback = Callable[[str], None]
+
+
+class StreamGuard:
+    """Passes streamed answer text to the screen without bypassing the prompt-leak check.
+
+    The leak check needs a long verbatim slice of the system prompt (see leaks_system_prompt), so
+    the last HOLD_BACK characters are only shown once the answer is complete and has been checked.
+    A leak stops the stream; text written before a tool call is cleared when the tool round starts.
+    """
+
+    HOLD_BACK = 90  # longer than any prompt slice the leak check can miss once it has seen more text
+
+    def __init__(self, on_text: TextCallback) -> None:
+        self.on_text = on_text
+        self.text = ""
+        self.shown = 0
+        self.blocked = False
+
+    def add(self, piece: str) -> None:
+        if self.blocked or not piece:
+            return
+        self.text += piece
+        if leaks_system_prompt(self.text, SYSTEM_PROMPT):
+            self.blocked = True
+            self.on_text("")
+            return
+        visible = max(0, len(self.text) - self.HOLD_BACK)
+        if visible > self.shown:
+            self.shown = visible
+            self.on_text(self.text[:visible])
+
+    def reset(self) -> None:
+        """The model called a tool instead of answering: clear any preamble it wrote."""
+        if self.shown:
+            self.on_text("")
+        self.text, self.shown = "", 0
+
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "") for block in content if isinstance(block, dict) and block.get("type", "text") == "text"
+        )
+    return ""
+
+
+def _stream_round(model: Any, messages: list[BaseMessage], guard: StreamGuard) -> AIMessage:
+    """One model call, streamed: text goes to the guard until the reply turns out to be a tool call."""
+    full = None
+    for chunk in model.stream(messages):
+        full = chunk if full is None else full + chunk
+        if not full.tool_call_chunks:
+            guard.add(_text_of(chunk.content))
+    if full is None:
+        raise AgentRunError("The model returned an empty response.")
+    message = message_chunk_to_message(full)
+    if message.tool_calls:
+        guard.reset()
+    return message
+
+
 def _run_tool(tools_by_name: dict[str, Any], name: str, args: dict[str, Any]) -> tuple[str, bool]:
     """Run one tool; errors become a result the model can read instead of crashing the run."""
     selected_tool = tools_by_name.get(name)
@@ -58,11 +128,13 @@ def _final_text(content: Any) -> str:
 
 def _run_openai_compatible(
     question: str, api_key: str, model_name: str, tools: list[Any], history: list[BaseMessage], provider: str,
-    max_tool_rounds: int, system: str = SYSTEM_PROMPT,
+    max_tool_rounds: int, system: str = SYSTEM_PROMPT, on_text: TextCallback | None = None,
 ) -> tuple[str, list[BaseMessage]]:
     from langchain_openai import ChatOpenAI
 
     options: dict[str, Any] = {"model": model_name, "api_key": api_key, "temperature": 0}
+    if on_text is not None:
+        options["stream_usage"] = True  # token counts arrive in the last streamed chunk
     if provider == "openrouter":
         options["base_url"] = PROVIDER_BASE_URLS["openrouter"]
         options["default_headers"] = {"X-Title": "Market Lens SEC Research"}
@@ -70,8 +142,9 @@ def _run_openai_compatible(
     messages: list[BaseMessage] = [SystemMessage(content=system), *history, HumanMessage(content=question)]
     tools_by_name = {item.name: item for item in tools}
 
+    guard = StreamGuard(on_text) if on_text is not None else None
     for _ in range(max_tool_rounds + 1):
-        response = model.invoke(messages)
+        response = _stream_round(model, messages, guard) if guard else model.invoke(messages)
         messages.append(response)
         if not isinstance(response, AIMessage) or not response.tool_calls:
             return _final_text(response.content), messages
@@ -108,7 +181,7 @@ def _history_for_anthropic(history: list[BaseMessage]) -> list[dict[str, Any]]:
 
 def _run_anthropic(
     question: str, api_key: str, model_name: str, tools: list[Any], history: list[BaseMessage], max_tool_rounds: int,
-    system: str = SYSTEM_PROMPT,
+    system: str = SYSTEM_PROMPT, on_text: TextCallback | None = None,
 ) -> tuple[str, list[BaseMessage]]:
     """Manual tool-use loop on the official Anthropic SDK.
 
@@ -123,18 +196,28 @@ def _run_anthropic(
     api_messages: list[dict[str, Any]] = [*_history_for_anthropic(history), {"role": "user", "content": question}]
     transcript: list[BaseMessage] = [SystemMessage(content=system), *history, HumanMessage(content=question)]
 
+    guard = StreamGuard(on_text) if on_text is not None else None
     for _ in range(max_tool_rounds + 1):
-        response = client.beta.messages.create(
-            model=model_name,
-            max_tokens=16000,
-            system=system,
-            tools=tool_definitions,
-            messages=api_messages,
-            output_config={"effort": "medium"},
+        params: dict[str, Any] = {
+            "model": model_name,
+            "max_tokens": 16000,
+            "system": system,
+            "tools": tool_definitions,
+            "messages": api_messages,
+            "output_config": {"effort": "medium"},
             # On a safety decline, the API re-runs the request on a suitable fallback model.
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        )
+            "betas": ["server-side-fallback-2026-07-01"],
+            "fallbacks": "default",
+        }
+        if guard:
+            with client.beta.messages.stream(**params) as stream:
+                for piece in stream.text_stream:
+                    guard.add(piece)
+                response = stream.get_final_message()
+            if response.stop_reason == "tool_use":
+                guard.reset()
+        else:
+            response = client.beta.messages.create(**params)
         if response.stop_reason == "refusal":
             raise AgentRunError("Claude declined this request. Try rephrasing it as a research question.")
 
@@ -212,7 +295,14 @@ def run_research_agent(
     max_tool_rounds: int = 5,
     provider: str = "openrouter",
     language: str = "en",
+    on_text: TextCallback | None = None,
 ) -> tuple[str, list[BaseMessage]]:
+    """Answer a question with tools.
+
+    With on_text, the final answer is streamed: on_text receives the visible answer so far (a growing
+    string; "" means clear it). The returned answer is always the complete, checked text, which the
+    caller shows in place of the streamed preview.
+    """
     if not question.strip() or len(question) > 4000:
         raise ValueError("Enter a question between 1 and 4,000 characters.")
     if not api_key.strip():
@@ -223,7 +313,9 @@ def run_research_agent(
     system = SYSTEM_PROMPT + language_instruction(language)
 
     if provider == "anthropic":
-        return _run_anthropic(question, api_key, model_name, tools, history or [], max_tool_rounds, system)
+        return _run_anthropic(question, api_key, model_name, tools, history or [], max_tool_rounds, system, on_text)
     if provider in PROVIDER_BASE_URLS:
-        return _run_openai_compatible(question, api_key, model_name, tools, history or [], provider, max_tool_rounds, system)
+        return _run_openai_compatible(
+            question, api_key, model_name, tools, history or [], provider, max_tool_rounds, system, on_text
+        )
     raise ValueError(f"Unknown model provider: {provider}.")
