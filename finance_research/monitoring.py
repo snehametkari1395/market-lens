@@ -102,6 +102,13 @@ def summarize_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         "tool_counts": tool_counts,
         "figures_checked": sum(int(e.get("figures_checked") or 0) for e in questions),
         "figures_unverified": sum(int(e.get("figures_unverified") or 0) for e in questions),
+        "citations_checked": sum(int(e.get("citations_checked") or 0) for e in questions),
+        "citations_unknown": sum(int(e.get("citations_unknown") or 0) for e in questions),
+        "citation_check_rate": (
+            1 - sum(int(e.get("citations_unknown") or 0) for e in questions) / cited
+            if (cited := sum(int(e.get("citations_checked") or 0) for e in questions))
+            else None
+        ),
         "figure_check_rate": (
             1 - sum(int(e.get("figures_unverified") or 0) for e in questions) / checked
             if (checked := sum(int(e.get("figures_checked") or 0) for e in questions))

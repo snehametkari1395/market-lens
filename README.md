@@ -14,6 +14,7 @@ Market Lens is a Streamlit research assistant for comparing public companies usi
 - Numbered source citations under every assistant answer, built from the data the tools actually retrieved
 - Figure check: every number in an answer is matched against the tool data (allowing for rounding) or recognised as a growth rate or ratio calculated from it; unmatched figures are flagged, and the Monitoring tab tracks the share verified
 - Streaming answers: the final answer appears word by word (OpenRouter, OpenAI and Anthropic), while the prompt-leak check still runs on the streamed text and holds back the last few words until the answer is complete
+- Citation check: every link and [n] reference in an answer is compared with the sources the tools actually retrieved; invented links or out-of-range numbers are flagged under the answer, and the Monitoring tab tracks the share of citations verified (it confirms a cited source exists, not that it supports the sentence)
 - Conversation history with timestamps, Markdown/JSON export, and a clear-conversation button
 - RAG visualization: step-by-step retrieval view with per-chunk relevance scores, an index overview chart, and a "Try a retrieval" panel in the Filing library
 - A Help & guide tab with a live setup checklist and a built-in guide chatbot that works without an API key
@@ -185,6 +186,7 @@ The tools: SEC financials, ratio calculation, company comparison, filing search,
 | `finance_research/events.py` | 8-K company events |
 | `finance_research/analytics.py`, `prices.py`, `screening.py` | Ratios, scorecard, share prices, shortlist |
 | `finance_research/security.py`, `auth.py`, `ratelimit.py`, `monitoring.py` | Prompt-injection guards, accounts, limits, logging |
+| `finance_research/factcheck.py`, `citecheck.py` | Figure check and citation check on every answer |
 | `finance_research/prompts.py`, `schemas.py` | Versioned prompts; Pydantic schemas for model replies, tool inputs and saved files |
 | `tests/` | Automated tests (run with `pytest`) |
 

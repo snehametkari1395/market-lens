@@ -42,6 +42,7 @@ from finance_research.valuation import VALUATION_NOTE, get_valuation
 from finance_research.portfolio import ALERT_CONDITIONS, clean_alerts, clean_holdings, clean_watchlist, triggered_alerts, value_holdings
 from finance_research.private_companies import FORM_D_NOTE, PRIVATE_COMPANIES, get_private_funding
 from finance_research.events import summary_prompt as event_summary_prompt
+from finance_research.citecheck import STATUS_LABELS as CITATION_STATUS, check_citations
 from finance_research.factcheck import verify_answer
 from finance_research.prices import PriceDataError, fetch_price_history, indexed_prices, price_growth
 from finance_research.evaluation import evaluate_generation, evaluate_retrieval, generate_test_set, list_runs, save_run
@@ -682,9 +683,44 @@ def _render_figure_check(message: dict[str, Any], key: str) -> None:
         )
 
 
+def _render_citation_check(message: dict[str, Any], key: str) -> None:
+    """Show whether each link or [n] reference in the answer points to a source the app retrieved."""
+    check = message.get("citation_check")
+    if check is None and message.get("tools"):
+        check = check_citations(str(message.get("content", "")), message.get("citations") or [], message["tools"])
+    if not check or not check.get("checked"):
+        return
+    if check["unknown"]:
+        unknown = [item["text"] for item in check["references"] if item["status"] == "unknown"]
+        st.warning(
+            f"**Citation check:** {check['unknown']} reference(s) in this answer aren't among the sources the app "
+            f"retrieved, so don't rely on {'it' if check['unknown'] == 1 else 'them'}: "
+            + ", ".join(f"`{text}`" for text in unknown[:5]),
+            icon=":material/link_off:",
+        )
+    elif check["matched"]:
+        st.caption(f":material/link: **Citation check:** all {check['matched']} cited source(s) are ones the app retrieved.")
+    with st.expander("Citation check details", icon=":material/link:"):
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"Reference": item["text"], "Type": "Link" if item["kind"] == "link" else "Number", "Result": CITATION_STATUS[item["status"]]}
+                    for item in check["references"]
+                ]
+            ),
+            hide_index=True,
+            key=f"{key}-citations",
+        )
+        st.caption(
+            "Each link and [n] reference in the answer is compared with the sources the tools returned. "
+            "This confirms a cited source exists, not that it supports the sentence it's attached to."
+        )
+
+
 def _render_assistant_extras(message: dict[str, Any], key: str) -> None:
     _render_usage_caption(message.get("usage") or {})
     _render_figure_check(message, key)
+    _render_citation_check(message, key)
     citations = message.get("citations") or []
     if citations:
         st.markdown("**Sources**\n\n" + format_citations_markdown(citations))
@@ -2988,6 +3024,8 @@ with assistant:
                 answer_id = os.urandom(8).hex()
                 top_relevance = _top_relevance(tool_results)
                 verification = verify_answer(answer, tool_results)
+                citations = extract_citations(tool_results)
+                citation_check = check_citations(answer, citations, tool_results)
                 monitor.event(
                     "chat_answer",
                     **log_context,
@@ -3003,6 +3041,8 @@ with assistant:
                     tool_errors=sum(1 for item in tool_results if isinstance(item["content"], dict) and item["content"].get("error")),
                     figures_checked=verification["checked"],
                     figures_unverified=verification["unverified"],
+                    citations_checked=citation_check["matched"] + citation_check["unknown"],
+                    citations_unknown=citation_check["unknown"],
                     prompt_version=SYSTEM_PROMPT_VERSION,
                     query_translation_prompt=(
                         active_prompt_ids("query_translation")["query_translation"] if st.session_state["query_translation"] else None
@@ -3013,8 +3053,9 @@ with assistant:
                     "content": answer,
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
                     "tools": tool_results,
-                    "citations": extract_citations(tool_results),
+                    "citations": citations,
                     "verification": verification,
+                    "citation_check": citation_check,
                     "usage": usage,
                     "answer_id": answer_id,
                     "strategy": search_strategy,
@@ -3565,6 +3606,13 @@ with monitoring:
                 "—" if stats["figure_check_rate"] is None else f"{stats['figure_check_rate']:.0%}",
                 border=True,
                 help=f"Share of numbers in answers found in, or calculated from, the tool data. {stats['figures_checked']} checked.",
+            )
+            st.metric(
+                "Citations verified",
+                "—" if stats["citation_check_rate"] is None else f"{stats['citation_check_rate']:.0%}",
+                border=True,
+                help=f"Share of links and [n] references in answers that point to a source the tools retrieved. "
+                f"{stats['citations_checked']} checked.",
             )
 
         if events:
